@@ -40,6 +40,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers;
+import io.reactivex.rxjava3.core.Observable;
+import io.reactivex.rxjava3.disposables.Disposable;
+import io.reactivex.rxjava3.schedulers.Schedulers;
+import de.danoeh.antennapod.net.common.RedirectChecker;
+
 /**
  * Manages the MediaPlayer object of the PlaybackService.
  */
@@ -64,6 +70,7 @@ public class LocalPSMP extends PlaybackServiceMediaPlayer {
     private LiveData<Integer> androidAutoConnectionState;
     private boolean androidAutoConnected;
     private Observer<Integer> androidAutoConnectionObserver;
+    private Disposable streamResolutionDisposable;
 
     public LocalPSMP(@NonNull Context context,
                      @NonNull PlaybackServiceMediaPlayer.PSMPCallback callback) {
@@ -155,12 +162,10 @@ public class LocalPSMP extends PlaybackServiceMediaPlayer {
                 if (playerStatus == PlayerStatus.PLAYING) {
                     callback.onPlaybackPause(media, getPosition());
                 }
-
                 if (!media.getIdentifier().equals(playable.getIdentifier())) {
                     final Playable oldMedia = media;
                     callback.onPostPlayback(oldMedia, false, false, true);
                 }
-
                 setPlayerStatus(PlayerStatus.INDETERMINATE, null);
             }
         }
@@ -172,44 +177,73 @@ public class LocalPSMP extends PlaybackServiceMediaPlayer {
         createMediaPlayer();
         LocalPSMP.this.startWhenPrepared.set(startWhenPrepared);
         setPlayerStatus(PlayerStatus.INITIALIZING, media);
+
         try {
             callback.ensureMediaInfoLoaded(media);
             callback.onMediaChanged(false);
             setPlaybackParams(PlaybackSpeedUtils.getCurrentPlaybackSpeed(media),
                     PlaybackSpeedUtils.getCurrentSkipSilencePreference(media)
                             == FeedPreferences.SkipSilence.AGGRESSIVE);
+
             if (stream) {
-                if (playable instanceof FeedMedia) {
-                    FeedMedia feedMedia = (FeedMedia) playable;
-                    FeedPreferences preferences = feedMedia.getItem().getFeed().getPreferences();
-                    mediaPlayer.setDataSource(
-                            media.getStreamUrl(),
-                            preferences.getUsername(),
-                            preferences.getPassword());
-                } else {
-                    mediaPlayer.setDataSource(media.getStreamUrl());
-                }
+                // Follow redirect to resolve playback URL
+                streamResolutionDisposable = Observable.fromCallable(() -> de.danoeh.antennapod.net.common.RedirectChecker.resolveStreamUrl(media.getStreamUrl()))
+                        .subscribeOn(Schedulers.io())
+                        .observeOn(AndroidSchedulers.mainThread())
+                        .subscribe(
+                                resolvedUrl -> {
+                                    // Ensure we are still trying to play the same media
+                                    if (media != playable) return;
+
+                                    try {
+                                        if (playable instanceof FeedMedia) {
+                                            FeedMedia feedMedia = (FeedMedia) playable;
+                                            FeedPreferences preferences = feedMedia.getItem().getFeed().getPreferences();
+                                            mediaPlayer.setDataSource(
+                                                    resolvedUrl,
+                                                    preferences.getUsername(),
+                                                    preferences.getPassword());
+                                        } else {
+                                            mediaPlayer.setDataSource(resolvedUrl);
+                                        }
+                                        // Continue setup now that data source is set
+                                        onDataSourceSet(prepareImmediately, startWhenPrepared);
+                                    } catch (Exception e) {
+                                        handlePlayerInitError(e);
+                                    }
+                                },
+                                this::handlePlayerInitError
+                        );
             } else if (media.getLocalFileUrl() != null && new File(media.getLocalFileUrl()).canRead()) {
                 mediaPlayer.setDataSource(media.getLocalFileUrl());
+                onDataSourceSet(prepareImmediately, startWhenPrepared);
             } else {
                 throw new IOException("Unable to read local file " + media.getLocalFileUrl());
             }
-            
-            if (!androidAutoConnected) {
-                setPlayerStatus(PlayerStatus.INITIALIZED, media);
-            }
-
-            if (prepareImmediately) {
-                setPlayerStatus(PlayerStatus.PREPARING, media);
-                mediaPlayer.prepare();
-                onPrepared(startWhenPrepared);
-            }
 
         } catch (IOException | IllegalStateException e) {
-            e.printStackTrace();
-            setPlayerStatus(PlayerStatus.ERROR, null);
-            EventBus.getDefault().postSticky(new PlayerErrorEvent(e.getLocalizedMessage()));
+            handlePlayerInitError(e);
         }
+    }
+
+    // Helper to continue setup after data source is set (Synchronous)
+    private void onDataSourceSet(boolean prepareImmediately, boolean startWhenPrepared) {
+        if (!androidAutoConnected) {
+            setPlayerStatus(PlayerStatus.INITIALIZED, media);
+        }
+
+        if (prepareImmediately) {
+            setPlayerStatus(PlayerStatus.PREPARING, media);
+            mediaPlayer.prepare();
+            onPrepared(startWhenPrepared);
+        }
+    }
+
+    // Consolidated error handling
+    private void handlePlayerInitError(Throwable e) {
+        e.printStackTrace();
+        setPlayerStatus(PlayerStatus.ERROR, null);
+        EventBus.getDefault().postSticky(new PlayerErrorEvent(e.getLocalizedMessage()));
     }
 
     /**
@@ -536,6 +570,9 @@ public class LocalPSMP extends PlaybackServiceMediaPlayer {
             mediaPlayer.release();
             mediaPlayer = null;
             playerStatus = PlayerStatus.STOPPED;
+        }
+        if (streamResolutionDisposable != null) {
+            streamResolutionDisposable.dispose();
         }
         androidAutoConnectionState.removeObserver(androidAutoConnectionObserver);
         isShutDown = true;

@@ -50,4 +50,22 @@ public abstract class RedirectChecker {
         }
         return null;
     }
+
+    public static String resolveStreamUrl(String initialUrl) {
+        try {
+            Request request = new Request.Builder()
+                    .url(initialUrl).head().build();
+            try (Response response = AntennapodHttpClient.getHttpClient().newCall(request).execute()) {
+                // The response.request().url() will contain the final URL after following redirects
+                String newUrl = response.request().url().toString();
+                if (!initialUrl.equals(newUrl)) {
+                    Log.d("StreamResolver", initialUrl + "\nredirected to\n" + newUrl);
+                }
+                return newUrl;
+            }
+        } catch (Exception e) {
+            Log.e("StreamResolver", "Failed to resolve URL", e);
+            return initialUrl; // Fallback to original if resolution fails
+        }
+    }
 }
